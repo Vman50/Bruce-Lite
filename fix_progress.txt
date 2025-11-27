@@ -1,0 +1,5 @@
+Line 70: Change "bool showProgress = false;" to "bool progressVisible = false;"
+Line 1439: Change "showProgress = true;" to "progressVisible = true;"
+Line 1444: Change "showProgress = false;" to "progressVisible = false;"
+Line 1448: Change "if (!showProgress) return;" to "if (!progressVisible) return;"
+Line 402: Change "(showProgress) ||" to "(progressVisible) ||"

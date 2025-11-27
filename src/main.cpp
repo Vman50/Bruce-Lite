@@ -6,17 +6,42 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
-#include <BleKeyboard.h> // Ensure you have installed the library by T-vK
+#include <BleKeyboard.h>
 #include <BLEDevice.h>
-// compact slot port (smaller replacement for OpenELAB import)
 #include "slot_port.h"
-// TV-B-Gone / IR integration (self-contained sender in `src/tvbgone.h`)
 #include "tvbgone.h"
 #include "theme.h"
 
-// --- CONFIG ---
 const uint16_t kIrLed = 26;
 IRsend irsend(kIrLed);
+
+const int CARD_TRANSITION_MS = 150;
+const int TOAST_DURATION_MS = 2000;
+const int ITEM_HEIGHT = 27;
+const int LIST_TOP = 26;
+const int PADDING = 8;
+const int SCROLL_BAR_WIDTH = 4;
+const int FOCUS_RING_THICKNESS = 2;
+const int FOCUS_RING_INNER_GAP = 2;
+const int TEXT_SIZE = 2; // universal text size for better readability
+
+const int LOW_BATTERY_THRESHOLD = 15;
+const unsigned long SCREEN_DIM_TIMEOUT = 30000;
+const unsigned long SCREEN_OFF_TIMEOUT = 120000;
+unsigned long lastActivityTime = 0;
+int screenBrightness = 7;
+bool screenDimmed = false;
+
+struct Settings {
+  int brightness = 7;
+  bool autoDim = true;
+  unsigned long dimTimeout = 30000;
+  bool autoReconnectBLE = true;
+  int rapidFireDelay = 200;
+  String lastKeyboardMAC = "";
+  String lastMediaMAC = "";
+} settings;
+const char* SETTINGS_FILE = "/settings.cfg";
 
 WebServer server(80);
 DNSServer dnsServer;
@@ -26,18 +51,22 @@ IPAddress apIP(192, 168, 4, 1);
 BleKeyboard bleKeyboard("connect for fun", "M5Stack", 100);
 BleKeyboard bleMedia("connect for fun", "M5Stack", 100);
 
-// --- THEME (defined in theme.h) ---
-uint16_t currentTheme = 0x07E0; // Matrix Green (default theme)
+uint16_t currentTheme = 0x07E0;
 uint16_t currentDark = 0x0200;
 uint16_t currentBg = BLACK;
 uint16_t currentText = 0x07E0;
 const char* THEME_FILE = "/theme.cfg";
 
-// --- TOAST NOTIFICATION ---
+enum ToastType { TOAST_INFO, TOAST_SUCCESS, TOAST_ERROR, TOAST_WARNING };
 String toastMessage = "";
 unsigned long toastEndTime = 0;
+ToastType toastType = TOAST_INFO;
 
-// --- BLUETOOTH ICON BITMAP (10x8) ---
+bool progressVisible = false;
+int progressCurrent = 0;
+int progressTotal = 100;
+String progressLabel = "";
+
 const uint8_t btIcon[10] = {
   0b00010000,
   0b00011000,
@@ -51,75 +80,79 @@ const uint8_t btIcon[10] = {
   0b00000000
 };
 
-// --- SPRITE BUFFER ---
 TFT_eSprite canvas = TFT_eSprite(&M5.Lcd);
 
-// --- STATE ---
-enum State { MAIN_MENU, IR_MENU, FILE_BROWSER, REMOTE_CONTROL, CLOCK_APP, SLOT_GAME, PONG_GAME, THEME_MENU, WIFI_MODE, BLE_MENU, BLE_SPAM_MENU, BLE_KEYBOARD_MENU, BLE_MEDIA_ACTIVE, BLE_ATTACK_ACTIVE, PLACEHOLDER, UPLOADING };
+enum State { MAIN_MENU, IR_MENU, FILE_BROWSER, REMOTE_CONTROL, CLOCK_APP, SLOT_GAME, PONG_GAME, THEME_MENU, WIFI_MODE, BLE_MENU, BLE_PAIRING, BLE_SPAM_MENU, BLE_KEYBOARD_MENU, BLE_MEDIA_ACTIVE, BLE_ATTACK_ACTIVE, PLACEHOLDER, UPLOADING, GAMES_MENU, SETTINGS_MENU };
 State currentState = MAIN_MENU;
+int lastMainMenuIndex = 0;
 
-// Data
 struct IrCmd { String name; String proto; uint64_t code; int bits; };
-IrCmd irCommands[150]; 
-String fileList[50];   
+IrCmd irCommands[150];
+String fileList[50];
 int totalFiles = 0;
 int totalCmds = 0;
 
-// Navigation
 int selectedIndex = 0;
-int scrollOffset = 0; 
+int scrollOffset = 0;
 String currentFileName = "";
+State previousState = MAIN_MENU;
+int savedFileIndex = 0;
 
-// MENU ITEMS
-const char* mainMenuItems[] = { "IR Remotes", "Clock", "Slots", "Pong", "Theme", "WiFi", "Bluetooth" };
-int mainMenuCount = 7;
-const char* irMenuItems[] = { "File Browser", "TV-B-Gone" };
+
+const char* mainMenuItems[] = { "IR Remotes", "Clock", "Games", "WiFi", "Bluetooth", "Settings" };
+int mainMenuCount = 6;
+const char* settingsMenuItems[] = { "Brightness", "Auto Dim", "Dim Timeout", "Auto-Reconnect BLE", "Rapid Fire Delay", "Theme" };
+int settingsMenuCount = 6;
+const char* irMenuItems[] = { "Custom IR Files", "TV-B-Gone" };
 int irMenuCount = 2;
-const char* bleMenuItems[] = { "Media Remote", "Keyboard Attacks", "Device Spam" };
-int bleMenuCount = 3;
-const char* keyboardMenuItems[] = { "Screenshot", "Rapid Fire", "Open Google", "Rick Roll" };
-int keyboardMenuCount = 4;
+const char* gamesMenuItems[] = { "Slots", "Pong" };
+int gamesMenuCount = 2;
+const char* bleMenuItems[] = { "Pair Keyboard", "Media Remote", "Keyboard Attacks", "Device Spam" };
+int bleMenuCount = 4;
+const char* keyboardMenuItems[] = { "Screenshot", "Open Google", "Rick Roll" };
+int keyboardMenuCount = 3;
 const char* spamMenuItems[] = { "Evil Apple Juice", "Sour Apple", "Android Fast Pair" };
 int spamMenuCount = 3;
 
-// Timing
 RTC_TimeTypeDef RTC_TimeStruct;
 unsigned long lastUpdate = 0;
 unsigned long lastIrFire = 0;
 unsigned long confirmationEndTime = 0;
 
-// Slot Machine
+int lastRenderedState = -1;
+int lastRenderedIndex = -1;
+bool forceRedraw = true;
+
 int credits = 100; bool isSpinning = false; unsigned long spinStart = 0;
 int slots[3] = {7, 7, 7}; int stopIndex = 0; String statusMsg = "BET: 10";
 bool winAnimationActive = false; unsigned long winAnimationEnd = 0;
 int bet = 10;
-// Manual-stop slot state (adapted from OpenELAB behavior)
 enum SlotsState { SLOTS_INIT, SLOTS_RUNNING, SLOTS_STOPPING, SLOTS_FLUSH, SLOTS_HIGHSCORE };
 SlotsState slotsState = SLOTS_INIT;
 int stopStage = 0; // which column will be stopped next
 unsigned long flushTick = 0; int flushCount = 0;
-// High score UI long-press detection
 unsigned long btnBPressStart = 0;
 bool btnBPressActive = false;
 
-// BLE pairing long-press helpers
 unsigned long bleBtnAPressStart = 0;
 bool bleBtnAPressActive = false;
 unsigned long bleBtnBPressStart = 0;
 bool bleBtnBPressActive = false;
 
-// Improved reel physics
+// Back button (power) double-press detection
+unsigned long lastBackPressTime = 0;
+int backPressCount = 0;
+
 const int REEL_COUNT = 3;
 const int SYMBOL_COUNT = 10;
 const float SYMBOL_ANGLE = 360.0f / SYMBOL_COUNT;
 float reelAngle[REEL_COUNT] = {0,0,0};
-float reelVel[REEL_COUNT] = {0,0,0}; // degrees per second
-float reelAcc[REEL_COUNT] = {0,0,0}; // degrees per second^2
+float reelVel[REEL_COUNT] = {0,0,0};
+float reelAcc[REEL_COUNT] = {0,0,0};
 enum ReelState { R_STOPPED, R_SPINNING, R_BRAKING };
 ReelState reelState[REEL_COUNT] = { R_STOPPED, R_STOPPED, R_STOPPED };
 int reelIndex[REEL_COUNT] = {0,0,0};
 
-// High score persistence
 int highScore = 0;
 const char* HIGHSCORE_FILE = "/highscore.txt";
 
@@ -127,12 +160,11 @@ const char* HIGHSCORE_FILE = "/highscore.txt";
 int currentAttackType = 0;
 BLEAdvertising *pAdvertising;
 std::string bleSpamPayloads[] = {
-  "\x18\xff\x75\x00\x09\x06\x04\x03\x02\x01\x04\x03\x02\x01\x04\x03\x02\x01\x04\x03\x02\x01\x04\x03\x02\x01", // Evil Apple Juice
-  "\x1e\xff\x4c\x00\x07\x19\x01\x0a\x20\x63\x38\x64\x33\x31\x37\x35\x63\x39\x31\x64\x34\x34\x62\x33\x31\x30\x31", // Sour Apple
-  "\x15\xff\x75\x00\x42\x0e\x01\x06\x03\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c" // Android Fast Pair
+  "\x18\xff\x75\x00\x09\x06\x04\x03\x02\x01\x04\x03\x02\x01\x04\x03\x02\x01\x04\x03\x02\x01\x04\x03\x02\x01",
+  "\x1e\xff\x4c\x00\x07\x19\x01\x0a\x20\x63\x38\x64\x33\x31\x37\x35\x63\x39\x31\x64\x34\x34\x62\x33\x31\x30\x31",
+  "\x15\xff\x75\x00\x42\x0e\x01\x06\x03\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
 };
 
-// --- FORWARD DECLARATIONS ---
 void renderMainMenu();
 void renderListMenu();
 void renderClock();
@@ -145,18 +177,37 @@ void stopWiFi();
 void loadFileList();
 void loadFileCommands(String filename);
 void handleFileUpload();
-// Additional forward declarations (functions used before their definitions)
 void handleSerialCommands();
 void renderMediaRemote();
 void renderBleAttackScreen();
+void renderBlePairing();
 void renderThemeMenu();
-void showToast(String msg);
+void showToast(String msg, ToastType type = TOAST_INFO);
 void drawToast();
+void showProgress(String label, int current, int total);
+void hideProgress();
+void drawProgress();
+void loadSettings();
+void saveSettings();
+void renderSettingsMenu();
+void drawBatteryIcon(int x, int y, int width, int height);
+void updateActivity();
+void checkPowerManagement();
+void attemptBLEReconnect();
 void stopBle();
+void drawFocusRing(int x, int y, int w, int h, uint16_t colorOuter, uint16_t colorInner, int radius = 6);
+void handleSelect();
+int mapUserBrightness(int userLevel) {
+  // Tuned for M5StickC Plus 1.1 so each level is visibly distinct
+  // 1..10 -> {3,4,5,6,7,9,11,13,14,15}
+  static const int curve[10] = {3,4,5,6,7,9,11,13,14,15};
+  if (userLevel < 1) userLevel = 1;
+  if (userLevel > 10) userLevel = 10;
+  return curve[userLevel - 1];
+}
 void goBack();
 void moveCursor();
 void moveCursorBack();
-void handleSelect();
 void fireIR(int index);
 void fireAll();
 void startWiFi();
@@ -170,19 +221,29 @@ void openUrlForOs(const String &os, const String &url);
 void readHighScore();
 void writeHighScore();
 void updatePong();
+// Basic arc drawer to mimic Bruce's drawArc using TFT_eSprite
+void drawArcBasic(TFT_eSprite &spr, int cx, int cy, int outerR, int innerR, int startDeg, int endDeg, uint16_t color) {
+  if (startDeg > endDeg) { int t = startDeg; startDeg = endDeg; endDeg = t; }
+  if (outerR < innerR) { int t = outerR; outerR = innerR; innerR = t; }
+  for (int r = innerR; r <= outerR; ++r) {
+    for (int a = startDeg; a <= endDeg; ++a) {
+      float rad = a * PI / 180.0f;
+      int x = cx + (int)(cos(rad) * r);
+      int y = cy + (int)(sin(rad) * r);
+      spr.drawPixel(x, y, color);
+    }
+  }
+}
 
-// --- SLOT GAME: delegate to compact slot module ---
 void updateSlotGame() {
   slot_port_update();
 }
 
 void handleFileUpload() {
-  // Handle file uploads from the web UI and save them to LittleFS.
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     String filename = upload.filename;
     if (!filename.startsWith("/")) filename = "/" + filename;
-    // create directories if needed (LittleFS does not require explicit dirs)
     Serial.printf("Upload Start: %s\n", filename.c_str());
     File f = LittleFS.open(filename, "w");
     if (f) f.close();
@@ -201,7 +262,6 @@ void handleFileUpload() {
   }
 }
 
-// --- High score helpers ---
 void readHighScore() {
   if (LittleFS.exists(HIGHSCORE_FILE)) {
     File f = LittleFS.open(HIGHSCORE_FILE, "r");
@@ -221,7 +281,6 @@ void writeHighScore() {
   }
 }
 
-// --- PONG GAME ---
 void updatePong() {
   static bool initialized = false;
   static float ballX, ballY, ballVX, ballVY;
@@ -267,7 +326,6 @@ void updatePong() {
       ballVY += hit * 80;
     }
   }
-  // AI paddle collision (right)
   if (ballX >= 240 - 10 - paddleW && ballX <= 240 - 6) {
     if (ballY >= aiY && ballY <= aiY + paddleH) {
       ballX = 240 - 10 - paddleW; ballVX = -fabs(ballVX);
@@ -276,28 +334,21 @@ void updatePong() {
     }
   }
 
-  // scoring
   if (ballX < 0) { aiScore++; ballX = 120; ballY = 68; ballVX = 140; ballVY = 90; }
   if (ballX > 240) { playerScore++; ballX = 120; ballY = 68; ballVX = -140; ballVY = 90; }
 
-  // render
   canvas.fillSprite(currentBg);
   drawStatusBar("PONG");
-  // draw midline
   for (int y=30; y<120; y+=8) canvas.drawFastVLine(120, y, 4, currentDark);
-  // paddles
   canvas.fillRect(6, playerY, paddleW, paddleH, currentTheme);
   canvas.fillRect(240-6-paddleW, aiY, paddleW, paddleH, currentTheme);
-  // ball
   canvas.fillRect((int)ballX - 2, (int)ballY - 2, 4, 4, currentText);
-  // scores
   canvas.setTextColor(currentTheme); canvas.setTextSize(2);
   canvas.drawString(String(playerScore), 40, 34);
   canvas.drawRightString(String(aiScore), 200, 34, 1);
   canvas.pushSprite(0,0);
 }
 
-// --- SETUP ---
 void setup() {
   M5.begin();
   M5.Lcd.setRotation(3);
@@ -312,53 +363,95 @@ void setup() {
   if(!LittleFS.begin(true)) {
     canvas.fillSprite(RED); canvas.drawString("FS Error", 10, 10); canvas.pushSprite(0,0); while(1);
   }
-  // Load persistent high score
   readHighScore();
-  // Load theme from LittleFS if present
   loadTheme();
+  loadSettings();
+  int u = settings.brightness; if (u < 1) u = 1; if (u > 10) u = 10;
+  M5.Axp.ScreenBreath(mapUserBrightness(u));
+  lastActivityTime = millis();
   
   renderMainMenu();
+  forceRedraw = true;
 }
 
 void loop() {
   M5.update(); 
   handleSerialCommands();
+  checkPowerManagement();
   
-  // Refresh Screen (30 FPS)
-  if (millis() - lastUpdate > 33) {
+  if (currentState == BLE_MEDIA_ACTIVE || currentState == BLE_ATTACK_ACTIVE) {
+    attemptBLEReconnect();
+  }
+  
+  bool needsRedraw = forceRedraw || 
+                     (lastRenderedState != currentState) || 
+                     (lastRenderedIndex != selectedIndex) ||
+                     (currentState == CLOCK_APP) || 
+                     (currentState == SLOT_GAME) || 
+                     (currentState == PONG_GAME) ||
+                     (progressVisible) ||
+                     (millis() < toastEndTime);
+  
+  if (needsRedraw && millis() - lastUpdate > 33) {
+    lastRenderedState = currentState;
+    lastRenderedIndex = selectedIndex;
+    forceRedraw = false;
     if (currentState == CLOCK_APP) renderClock();
     else if (currentState == SLOT_GAME) updateSlotGame();
     else if (currentState == PONG_GAME) updatePong();
     else if (currentState == THEME_MENU) renderThemeMenu();
+    else if (currentState == SETTINGS_MENU) renderSettingsMenu();
     else if (currentState == WIFI_MODE) renderWiFi();
     else if (currentState == IR_MENU) renderBleMenu("IR REMOTES", irMenuItems, irMenuCount);
+    else if (currentState == GAMES_MENU) renderBleMenu("GAMES", gamesMenuItems, gamesMenuCount);
     else if (currentState == BLE_MENU) renderBleMenu("BLUETOOTH", bleMenuItems, bleMenuCount);
     else if (currentState == BLE_SPAM_MENU) renderBleMenu("DEVICE SPAM", spamMenuItems, spamMenuCount);
     else if (currentState == BLE_KEYBOARD_MENU) renderBleMenu("KEYBOARD ATTACKS", keyboardMenuItems, keyboardMenuCount);
+    else if (currentState == BLE_PAIRING) renderBlePairing();
     else if (currentState == BLE_MEDIA_ACTIVE) renderMediaRemote();
     else if (currentState == BLE_ATTACK_ACTIVE) renderBleAttackScreen();
     else if (currentState == MAIN_MENU) renderMainMenu();
-    else renderListMenu(); 
+    else renderListMenu();
+    
+    drawProgress();
+    
     lastUpdate = millis();
   }
 
-  // GLOBAL BACK BUTTON
-  if (M5.Axp.GetBtnPress() == 2) { 
-    if (currentState == WIFI_MODE) stopWiFi();
-    if (currentState == BLE_ATTACK_ACTIVE || currentState == BLE_MEDIA_ACTIVE) stopBle();
-    goBack();
+  // Handle double-press on the power/back button to go back on list menus
+  static bool lastPowerState = false;
+  bool currentPowerState = (M5.Axp.GetBtnPress() > 0);
+  if (!lastPowerState && currentPowerState) {
+    unsigned long nowMs = millis();
+    if (nowMs - lastBackPressTime <= 500) {
+      backPressCount++;
+    } else {
+      backPressCount = 1;
+    }
+    lastBackPressTime = nowMs;
+
+    // If in an active BLE mode, always stop and go back on any press
+    if (currentState == BLE_ATTACK_ACTIVE || currentState == BLE_MEDIA_ACTIVE) {
+      stopBle();
+      goBack();
+    } else if (backPressCount >= 2) {
+      // Double press detected: go back one level (applies to non-main menus)
+      goBack();
+      backPressCount = 0;
+    }
+    updateActivity();
+    forceRedraw = true;
+    lastPowerState = currentPowerState;
     return;
   }
+  lastPowerState = currentPowerState;
 
-  // Handle modes that have their own loop/controls
-  // Allow BLE menus (navigation) to process button events so they can scroll/select
-  if (currentState != MAIN_MENU && currentState != IR_MENU && currentState != FILE_BROWSER && currentState != REMOTE_CONTROL
-      && currentState != BLE_MENU && currentState != BLE_KEYBOARD_MENU && currentState != BLE_SPAM_MENU) return;
+  if (currentState != MAIN_MENU && currentState != IR_MENU && currentState != GAMES_MENU && currentState != SETTINGS_MENU && currentState != FILE_BROWSER && currentState != REMOTE_CONTROL
+      && currentState != BLE_MENU && currentState != BLE_PAIRING && currentState != BLE_KEYBOARD_MENU && currentState != BLE_SPAM_MENU && currentState != THEME_MENU) return;
 
-  // --- GENERAL UI CONTROLS ---
-  if (M5.BtnB.wasPressed()) { moveCursor(); }
-  if (M5.Axp.GetBtnPress() == 1) { moveCursorBack(); } // Power button single press = back in carousel
-  if (M5.BtnA.wasPressed()) { handleSelect(); }
+
+  if (M5.BtnB.wasPressed()) { moveCursor(); updateActivity(); forceRedraw = true; }
+  if (M5.BtnA.wasPressed()) { handleSelect(); updateActivity(); forceRedraw = true; }
   
   if (currentState == REMOTE_CONTROL) {
      String check = currentFileName; check.toUpperCase();
@@ -373,53 +466,25 @@ void loop() {
       }
   }
 
-  // BLE menu long-press handling: long-press A to toggle keyboard pairing, long-press B to toggle media pairing
-  if (currentState == BLE_MENU) {
-    // A button long-press
-    if (M5.BtnA.isPressed()) {
-      if (!bleBtnAPressActive) { bleBtnAPressActive = true; bleBtnAPressStart = millis(); }
-    } else {
-      if (bleBtnAPressActive) {
-        unsigned long dur = millis() - bleBtnAPressStart;
-        bleBtnAPressActive = false;
-        if (dur > 800) {
-          if (bleKeyboard.isConnected()) { bleKeyboard.end(); showToast("Keyboard off"); }
-          else { bleKeyboard.begin(); showToast("Pairing keyboard"); }
-        }
-      }
-    }
-
-    // B button long-press
-    if (M5.BtnB.isPressed()) {
-      if (!bleBtnBPressActive) { bleBtnBPressActive = true; bleBtnBPressStart = millis(); }
-    } else {
-      if (bleBtnBPressActive) {
-        unsigned long dur = millis() - bleBtnBPressStart;
-        bleBtnBPressActive = false;
-        if (dur > 800) {
-          if (bleMedia.isConnected()) { bleMedia.end(); showToast("Media off"); }
-          else { bleMedia.begin(); showToast("Pairing media"); }
-        }
-      }
-    }
-  }
 }
-
-// --- LOGIC ---
 
 void moveCursor() {
   int maxItems = 0;
   if (currentState == MAIN_MENU) maxItems = mainMenuCount;
   else if (currentState == IR_MENU) maxItems = irMenuCount;
+  else if (currentState == GAMES_MENU) maxItems = gamesMenuCount;
+  else if (currentState == SETTINGS_MENU) maxItems = settingsMenuCount;
   else if (currentState == FILE_BROWSER) maxItems = totalFiles;
   else if (currentState == REMOTE_CONTROL) maxItems = totalCmds;
   else if (currentState == THEME_MENU) maxItems = 8; // number of color presets
   else if (currentState == BLE_MENU) maxItems = bleMenuCount;
+  else if (currentState == BLE_PAIRING) maxItems = 1;
   else if (currentState == BLE_KEYBOARD_MENU) maxItems = keyboardMenuCount;
   else if (currentState == BLE_SPAM_MENU) maxItems = spamMenuCount;
   
   selectedIndex++;
   if (selectedIndex >= maxItems) { selectedIndex = 0; scrollOffset = 0; }
+  if (currentState == MAIN_MENU) { lastMainMenuIndex = selectedIndex; }
   
   if (currentState == IR_MENU || currentState == FILE_BROWSER || currentState == REMOTE_CONTROL) {
     if (selectedIndex >= scrollOffset + 4) scrollOffset = selectedIndex - 3;
@@ -431,15 +496,19 @@ void moveCursorBack() {
   int maxItems = 0;
   if (currentState == MAIN_MENU) maxItems = mainMenuCount;
   else if (currentState == IR_MENU) maxItems = irMenuCount;
+  else if (currentState == GAMES_MENU) maxItems = gamesMenuCount;
+  else if (currentState == SETTINGS_MENU) maxItems = settingsMenuCount;
   else if (currentState == FILE_BROWSER) maxItems = totalFiles;
   else if (currentState == REMOTE_CONTROL) maxItems = totalCmds;
   else if (currentState == THEME_MENU) maxItems = 8;
   else if (currentState == BLE_MENU) maxItems = bleMenuCount;
+  else if (currentState == BLE_PAIRING) maxItems = 1;
   else if (currentState == BLE_KEYBOARD_MENU) maxItems = keyboardMenuCount;
   else if (currentState == BLE_SPAM_MENU) maxItems = spamMenuCount;
   
   selectedIndex--;
   if (selectedIndex < 0) { selectedIndex = maxItems - 1; scrollOffset = (maxItems > 4) ? maxItems - 4 : 0; }
+  if (currentState == MAIN_MENU) { lastMainMenuIndex = selectedIndex; }
   
   if (currentState == IR_MENU || currentState == FILE_BROWSER || currentState == REMOTE_CONTROL) {
     if (selectedIndex < scrollOffset) scrollOffset = selectedIndex;
@@ -449,9 +518,58 @@ void moveCursorBack() {
 
 void handleSelect() {
   if (currentState == MAIN_MENU) {
+    lastMainMenuIndex = selectedIndex;
     if (selectedIndex == 0) { currentState = IR_MENU; selectedIndex = 0; }
     else if (selectedIndex == 1) currentState = CLOCK_APP; 
-    else if (selectedIndex == 2) {
+    else if (selectedIndex == 2) { currentState = GAMES_MENU; selectedIndex = 0; }
+    else if (selectedIndex == 3) startWiFi();
+    else if (selectedIndex == 4) { currentState = BLE_MENU; selectedIndex = 0; }
+    else if (selectedIndex == 5) { currentState = SETTINGS_MENU; selectedIndex = 0; }
+      else { currentState = PLACEHOLDER; }        
+  }
+  else if (currentState == SETTINGS_MENU) {
+    if (selectedIndex == 0) { // Brightness
+      settings.brightness++;
+      if (settings.brightness > 10) settings.brightness = 1;
+      int u = settings.brightness;
+      M5.Axp.ScreenBreath(mapUserBrightness(u));
+      saveSettings();
+      showToast("Brightness: " + String(settings.brightness) + "/10", TOAST_SUCCESS);
+    }
+    else if (selectedIndex == 1) { // Auto Dim
+      settings.autoDim = !settings.autoDim;
+      saveSettings();
+      showToast(settings.autoDim ? "Auto-Dim ON" : "Auto-Dim OFF", TOAST_SUCCESS);
+    }
+    else if (selectedIndex == 2) { // Dim Timeout
+      if (settings.dimTimeout == 15000) settings.dimTimeout = 30000;
+      else if (settings.dimTimeout == 30000) settings.dimTimeout = 60000;
+      else if (settings.dimTimeout == 60000) settings.dimTimeout = 120000;
+      else settings.dimTimeout = 15000;
+      saveSettings();
+      showToast("Timeout: " + String(settings.dimTimeout / 1000) + "s", TOAST_SUCCESS);
+    }
+    else if (selectedIndex == 3) { // Auto-Reconnect BLE
+      settings.autoReconnectBLE = !settings.autoReconnectBLE;
+      saveSettings();
+      showToast(settings.autoReconnectBLE ? "Auto-Reconnect ON" : "Auto-Reconnect OFF", TOAST_SUCCESS);
+    }
+    else if (selectedIndex == 4) { // Rapid Fire Delay
+      if (settings.rapidFireDelay == 10) settings.rapidFireDelay = 25;
+      else if (settings.rapidFireDelay == 25) settings.rapidFireDelay = 50;
+      else if (settings.rapidFireDelay == 50) settings.rapidFireDelay = 100;
+      else if (settings.rapidFireDelay == 100) settings.rapidFireDelay = 200;
+      else settings.rapidFireDelay = 10;
+      saveSettings();
+      showToast("Delay: " + String(settings.rapidFireDelay) + "ms", TOAST_SUCCESS);
+    }
+    else if (selectedIndex == 5) { // Theme
+      currentState = THEME_MENU;
+      selectedIndex = 0;
+    }
+  }
+  else if (currentState == GAMES_MENU) {
+    if (selectedIndex == 0) {
       currentState = SLOT_GAME; statusMsg = "BET: 10"; credits = 100;
       // initialize slot game state
       slotsState = SLOTS_INIT;
@@ -459,24 +577,27 @@ void handleSelect() {
       for (int i = 0; i < REEL_COUNT; i++) { reelState[i] = R_STOPPED; reelVel[i] = 0; reelAcc[i] = 0; reelAngle[i] = 0; reelIndex[i] = 0; slots[i]=0; }
       btnBPressActive = false; btnBPressStart = 0;
     }
-    else if (selectedIndex == 3) { currentState = PONG_GAME; }
-    else if (selectedIndex == 4) { currentState = THEME_MENU; selectedIndex = 0; }
-    else if (selectedIndex == 5) startWiFi();
-    else if (selectedIndex == 6) { currentState = BLE_MENU; selectedIndex = 0; }
-      else { currentState = PLACEHOLDER; }        
+    else if (selectedIndex == 1) { currentState = PONG_GAME; }
   }
   else if (currentState == IR_MENU) {
     if (selectedIndex == 0) loadFileList();
     else if (selectedIndex == 1) startTVBGone();
   }
   else if (currentState == BLE_MENU) {
-    if (selectedIndex == 0) startMediaRemote();
-    else if (selectedIndex == 1) { currentState = BLE_KEYBOARD_MENU; selectedIndex = 0; }
-    else if (selectedIndex == 2) { currentState = BLE_SPAM_MENU; selectedIndex = 0; }
+    if (selectedIndex == 0) { 
+      currentState = BLE_PAIRING;
+      // Check if already connected when entering pairing screen
+      if (!bleKeyboard.isConnected()) {
+        bleKeyboard.begin();
+      }
+    }
+    else if (selectedIndex == 1) startMediaRemote();
+    else if (selectedIndex == 2) { currentState = BLE_KEYBOARD_MENU; selectedIndex = 0; }
+    else if (selectedIndex == 3) { currentState = BLE_SPAM_MENU; selectedIndex = 0; }
   }
   else if (currentState == THEME_MENU) {
     // apply selected preset
-    uint16_t colors[] = { 0x07E0, 0x001F, 0xF800, 0xFD20, 0x780F, 0x07FF, 0xFC00, 0xF81F };
+    uint16_t colors[] = { 0x0400, 0x0010, 0x8000, 0x8280, 0x4007, 0x0410, 0x8200, 0x8010 };
     if (selectedIndex >= 0 && selectedIndex < 8) {
       currentTheme = colors[selectedIndex];
       currentText = currentTheme;
@@ -488,9 +609,9 @@ void handleSelect() {
       b = max(0, b - 3);
       currentDark = (r << 11) | (g << 5) | b;
       saveTheme();
-      showToast("Theme saved!");
-      // return to main menu
-      currentState = MAIN_MENU; selectedIndex = 0;
+      showToast("Theme saved!", TOAST_SUCCESS);
+      // return to settings menu
+      currentState = SETTINGS_MENU; selectedIndex = 5;
     }
   }
   else if (currentState == BLE_KEYBOARD_MENU) {
@@ -511,30 +632,112 @@ void handleSelect() {
 }
 
 void goBack() {
-  if (currentState == REMOTE_CONTROL) { loadFileList(); } 
-  else if (currentState == FILE_BROWSER) { currentState = IR_MENU; selectedIndex = 0; }
-  else if (currentState == IR_MENU) { currentState = MAIN_MENU; selectedIndex = 0; }
-  else if (currentState == BLE_KEYBOARD_MENU || currentState == BLE_SPAM_MENU) { currentState = BLE_MENU; selectedIndex = 0; }
-  else { currentState = MAIN_MENU; selectedIndex = 0; scrollOffset = 0; }
+  State tempState = currentState;
+  if (currentState == REMOTE_CONTROL) { 
+    currentState = FILE_BROWSER; 
+    selectedIndex = savedFileIndex; // Restore the file that was selected
+    // Restore scroll position to show the selected file
+    if (totalFiles > 4) {
+      scrollOffset = selectedIndex;
+      if (scrollOffset > totalFiles - 4) scrollOffset = totalFiles - 4;
+      if (scrollOffset < 0) scrollOffset = 0;
+    } else {
+      scrollOffset = 0;
+    }
+  } 
+  else if (currentState == FILE_BROWSER) { 
+    currentState = previousState; // Return to IR_MENU
+    selectedIndex = 0; 
+  }
+  else if (currentState == BLE_KEYBOARD_MENU || currentState == BLE_SPAM_MENU || currentState == BLE_PAIRING) { 
+    currentState = BLE_MENU; 
+    selectedIndex = 0; 
+  }
+  else if (currentState == GAMES_MENU) {
+    currentState = MAIN_MENU;
+    selectedIndex = lastMainMenuIndex;
+  }
+  else if (currentState == SETTINGS_MENU) {
+    currentState = MAIN_MENU;
+    selectedIndex = lastMainMenuIndex;
+  }
+  else if (currentState == SLOT_GAME || currentState == PONG_GAME) {
+    currentState = GAMES_MENU;
+    selectedIndex = 0;
+  }
+  else if (currentState == BLE_MEDIA_ACTIVE || currentState == BLE_ATTACK_ACTIVE) {
+    currentState = previousState; // Return to where we came from
+    selectedIndex = 0;
+  }
+  // Main menu card carousel navigation (go backwards with wrapping)
+  else if (currentState == IR_MENU) { 
+    currentState = MAIN_MENU; 
+    selectedIndex = lastMainMenuIndex; // return to last card
+  }
+  else if (currentState == CLOCK_APP) {
+    currentState = MAIN_MENU;
+    selectedIndex = lastMainMenuIndex; // return to last card
+  }
+  else if (currentState == THEME_MENU) {
+    currentState = SETTINGS_MENU;
+    selectedIndex = 4; // return to Theme item in settings
+  }
+  else if (currentState == WIFI_MODE) {
+    stopWiFi();
+    currentState = MAIN_MENU;
+    selectedIndex = lastMainMenuIndex; // return to last card
+  }
+  else if (currentState == BLE_MENU) {
+    currentState = MAIN_MENU;
+    selectedIndex = lastMainMenuIndex; // return to last card
+  }
+  else if (currentState == SETTINGS_MENU) {
+    currentState = MAIN_MENU;
+    selectedIndex = lastMainMenuIndex; // return to last card
+  }
+  else if (currentState == MAIN_MENU) {
+    // Move backward across cards using the global back button
+    selectedIndex = (selectedIndex - 1 + mainMenuCount) % mainMenuCount;
+    lastMainMenuIndex = selectedIndex;
+  }
+  else { 
+    currentState = MAIN_MENU; 
+    selectedIndex = lastMainMenuIndex; 
+    scrollOffset = 0; 
+  }
 }
 
-// --- BLUETOOTH LOGIC ---
 void stopBle() {
-  if (bleKeyboard.isConnected()) bleKeyboard.end();
-  if (bleMedia.isConnected()) bleMedia.end();
+  delay(100); // Small delay to ensure any pending operations complete
+  
+  if (bleKeyboard.isConnected()) {
+    bleKeyboard.end();
+    delay(50);
+  }
+  
+  if (bleMedia.isConnected()) {
+    bleMedia.end();
+    delay(50);
+  }
+  
   if (pAdvertising != nullptr) {
     pAdvertising->stop();
-    BLEDevice::deinit(false); // Use false to not fully shut down BLE stack if we might reuse it
+    delay(100);
+    BLEDevice::deinit(false);
+    pAdvertising = nullptr;
   }
 }
 
 void startMediaRemote() {
+  previousState = currentState; // Remember where we came from
   currentState = BLE_MEDIA_ACTIVE;
-  bleMedia.begin();
+  if (!bleMedia.isConnected()) {
+    bleMedia.begin();
+    showToast("Pairing media...", TOAST_INFO);
+  }
 }
 
 void startTVBGone() {
-  // Show simple status screen, then run the fast TV-B-GONE sequence (blocking)
   currentState = PLACEHOLDER;
   canvas.fillSprite(currentBg);
   drawStatusBar("TV-B-GONE");
@@ -543,71 +746,38 @@ void startTVBGone() {
   canvas.pushSprite(0,0);
   delay(200);
 
-  // Configure very fast mode and run
   tvbgone_set_gap_ms(5);
   tvbgone_send_fast_repeats(2);
   tvbgone_send_fast();
 
-  // Return to main menu when done
   statusMsg = "TV-B-GONE DONE";
   currentState = MAIN_MENU;
 }
 
 void startKeyboardAttack() {
+  previousState = currentState; // Remember where we came from
   currentState = BLE_ATTACK_ACTIVE;
   statusMsg = "Waiting to connect...";
-  bleKeyboard.begin();
+  if (!bleKeyboard.isConnected()) {
+    bleKeyboard.begin();
+    showToast("Pairing keyboard...", TOAST_INFO);
+  }
 }
 
 void executeKeyboardAttack() {
   if (!bleKeyboard.isConnected()) return;
 
   statusMsg = "Injecting...";
-  delay(1000); // Wait for connection to stabilize
+  delay(1000);
 
-  if (currentAttackType == 0) { // Screenshot
+  if (currentAttackType == 0) {
     bleKeyboard.press(KEY_LEFT_GUI);
     bleKeyboard.press(KEY_LEFT_SHIFT);
     bleKeyboard.press('s');
     delay(100);
     bleKeyboard.releaseAll();
   }
-  else if (currentAttackType == 1) { // Rapid Fire (configurable via /rapid_fire.cfg)
-    const int HARD_MAX = 500;
-    // defaults
-    char c = 'a';
-    int repeats = 20;
-    int gap = 50;
-    String os = "WINDOWS";
-    // read config if present
-    if (LittleFS.exists("/rapid_fire.cfg")) {
-      String sc = cfg_get_string("/rapid_fire.cfg", "CHAR", "a");
-      if (sc.length() > 0) c = sc.charAt(0);
-      repeats = cfg_get_int("/rapid_fire.cfg", "REPEATS", repeats);
-      gap = cfg_get_int("/rapid_fire.cfg", "GAP_MS", gap);
-      os = cfg_get_string("/rapid_fire.cfg", "OS", os);
-    }
-    if (repeats < 1) repeats = 1;
-    if (repeats > HARD_MAX) repeats = HARD_MAX;
-    if (gap < 0) gap = 0;
-
-    // If config requests opening a URL as part of the payload (OPEN_URL key), perform that first
-    if (LittleFS.exists("/rapid_fire.cfg")) {
-      String url = cfg_get_string("/rapid_fire.cfg", "OPEN_URL", "");
-      if (url.length() > 0) {
-        openUrlForOs(os, url);
-      }
-    }
-
-    for (int i = 0; i < repeats; ++i) {
-      if (!bleKeyboard.isConnected()) break;
-      bleKeyboard.print(c);
-      delay(gap);
-    }
-    bleKeyboard.releaseAll();
-  }
-  else if (currentAttackType == 2) { // Open Google (single new tab)
-    // Open run dialog and type URL (Windows-friendly)
+  else if (currentAttackType == 1) {
     if (bleKeyboard.isConnected()) {
       statusMsg = "Opening Google...";
       bleKeyboard.press(KEY_LEFT_GUI); bleKeyboard.press('r'); delay(100);
@@ -617,7 +787,7 @@ void executeKeyboardAttack() {
       bleKeyboard.releaseAll();
     }
   }
-  else if (currentAttackType == 3) { // Rick Roll
+  else if (currentAttackType == 2) {
     bleKeyboard.press(KEY_LEFT_GUI); bleKeyboard.press('r'); delay(100);
     bleKeyboard.releaseAll(); delay(200);
     bleKeyboard.print("start https://www.youtube.com/watch?v=dQw4w9WgXcQ");
@@ -628,6 +798,7 @@ void executeKeyboardAttack() {
 }
 
 void startSpamAttack() {
+  previousState = currentState; // Remember where we came from
   currentState = BLE_ATTACK_ACTIVE;
   BLEDevice::init("");
   pAdvertising = BLEDevice::getAdvertising();
@@ -635,112 +806,212 @@ void startSpamAttack() {
   oAdvertisementData.addData(bleSpamPayloads[currentAttackType]);
   pAdvertising->setAdvertisementData(oAdvertisementData);
   pAdvertising->start();
-  statusMsg = "BROADCASTING...";
+  statusMsg = String(spamMenuItems[currentAttackType]);
 }
 
-// --- RENDERERS ---
-
 void renderMainMenu() {
-    canvas.fillSprite(currentBg);
-    drawStatusBar("MAIN MENU");
-    int cardW = 160; int cardH = 90; int cardY = 30; int centerX = (240 - cardW) / 2; 
-    canvas.fillRoundRect(-100, cardY + 10, cardW, cardH - 20, 8, currentDark); 
-    canvas.fillRoundRect(240 - 60, cardY + 10, cardW, cardH - 20, 8, currentDark); 
-    canvas.fillRoundRect(centerX, cardY, cardW, cardH, 8, currentTheme);
-    canvas.drawRoundRect(centerX, cardY, cardW, cardH, 8, WHITE);
-    canvas.setTextColor(BLACK); canvas.setTextSize(2);
-    canvas.drawCentreString(mainMenuItems[selectedIndex], 120, cardY + 35, 1);
-    canvas.setTextSize(1); canvas.setTextColor(currentTheme);
-    canvas.drawCentreString("A: SELECT | B: NEXT | Pwr: BACK", 120, 125, 1);
-    canvas.pushSprite(0,0);
+  canvas.fillSprite(currentBg);
+  drawStatusBar("MAIN MENU");
+  int cardW = 160; int cardH = 90; int cardY = 30; int centerX = (240 - cardW) / 2; 
+  int leftCardX = PADDING - cardW;
+  int rightCardX = 240 - PADDING;
+  canvas.fillRoundRect(leftCardX, cardY + 10, cardW, cardH - 20, 8, currentDark); 
+  canvas.fillRoundRect(rightCardX, cardY + 10, cardW, cardH - 20, 8, currentDark); 
+  canvas.fillRoundRect(centerX, cardY, cardW, cardH, 8, currentTheme);
+  canvas.drawRoundRect(centerX, cardY, cardW, cardH, 8, WHITE);
+  canvas.drawRoundRect(centerX+1, cardY+1, cardW-2, cardH-2, 7, currentDark);
+  
+  int iconCenterX = centerX + cardW / 2;
+  int iconCenterY = cardY + 30;
+  float scale = 0.8;
+  canvas.setTextColor(BLACK);
+  
+  if (selectedIndex == 0) { // IR Remotes - IR transmitter with waves (from Bruce IRMenu)
+    int iconSize = scale * 60;
+    int radius = scale * 7;
+    int deltaRadius = scale * 10;
+    if (iconSize % 2 != 0) iconSize++;
+    // IR LED body (vertical rectangle and partial)
+    canvas.fillRect(iconCenterX - iconSize / 2, iconCenterY - iconSize / 2, iconSize / 6, iconSize, BLACK);
+    canvas.fillRect(iconCenterX - iconSize / 3, iconCenterY - iconSize / 3, iconSize / 6, 2 * iconSize / 3, BLACK);
+    // Signal waves (Bruce IR arcs: 220..320 degrees)
+    drawArcBasic(canvas, iconCenterX - iconSize / 6, iconCenterY, (int)(2.5 * radius), (int)(2 * radius), 220, 320, BLACK);
+    drawArcBasic(canvas, iconCenterX - iconSize / 6, iconCenterY, (int)(2.5 * radius + deltaRadius), (int)(2 * radius + deltaRadius), 220, 320, BLACK);
+    drawArcBasic(canvas, iconCenterX - iconSize / 6, iconCenterY, (int)(2.5 * radius + 2 * deltaRadius), (int)(2 * radius + 2 * deltaRadius), 220, 320, BLACK);
+  }
+  else if (selectedIndex == 1) { // Clock - analog clock (from Bruce ClockMenu)
+    int radius = scale * 30;
+    int pointerSize = scale * 15;
+    // Outer case (arc to match Bruce)
+    canvas.drawCircle(iconCenterX, iconCenterY, 1.1 * radius, BLACK);
+    canvas.drawCircle(iconCenterX, iconCenterY, radius, BLACK);
+    // Pivot center
+    canvas.fillCircle(iconCenterX, iconCenterY, radius / 10, BLACK);
+    // Hours & minutes (matching Bruce rotation: 10:10 style)
+    canvas.drawLine(iconCenterX, iconCenterY, iconCenterX - 2 * pointerSize / 3, iconCenterY - 2 * pointerSize / 3, BLACK);
+    canvas.drawLine(iconCenterX, iconCenterY, iconCenterX + pointerSize, iconCenterY - pointerSize, BLACK);
+  }
+  else if (selectedIndex == 2) { // Games - D-pad controller
+    // D-pad cross design (larger)
+    canvas.fillRect(iconCenterX - 6, iconCenterY - 16, 12, 32, BLACK); // vertical bar
+    canvas.fillRect(iconCenterX - 16, iconCenterY - 6, 32, 12, BLACK); // horizontal bar
+    canvas.fillCircle(iconCenterX, iconCenterY, 5, BLACK); // center button
+  }
+  else if (selectedIndex == 3) { // WiFi - Bruce Wifi icon (dot + arcs 130..230)
+    int deltaY = (int)(scale * 20);
+    int radius = (int)(scale * 6);
+    // Base dot
+    canvas.fillCircle(iconCenterX, iconCenterY + deltaY, radius, BLACK);
+    // Three arcs per Bruce
+    drawArcBasic(canvas, iconCenterX, iconCenterY + deltaY, deltaY + radius, deltaY, 130, 230, BLACK);
+    drawArcBasic(canvas, iconCenterX, iconCenterY + deltaY, 2 * deltaY + radius, 2 * deltaY, 130, 230, BLACK);
+    drawArcBasic(canvas, iconCenterX, iconCenterY + deltaY, 3 * deltaY + radius, 3 * deltaY, 130, 230, BLACK);
+  }
+  else if (selectedIndex == 4) { // Bluetooth - Bruce geometry
+    int lineWidth = (int)(scale * 5);
+    int iconW = (int)(scale * 36);
+    int iconH = (int)(scale * 60);
+    int radius = (int)(scale * 5);
+    int deltaRadius = (int)(scale * 10);
+    if (iconW % 2 != 0) iconW++;
+    if (iconH % 4 != 0) iconH += 4 - (iconH % 4);
+    // Core BT rune lines (approximate thick lines by drawing parallel offsets)
+    auto thickLine = [&](int x1,int y1,int x2,int y2){
+      for (int o = -(lineWidth/2); o <= (lineWidth/2); ++o) {
+        canvas.drawLine(x1+o, y1, x2+o, y2, BLACK);
+      }
+    };
+    thickLine(iconCenterX, iconCenterY + iconH / 4, iconCenterX - iconW, iconCenterY - iconH / 4);
+    thickLine(iconCenterX, iconCenterY - iconH / 4, iconCenterX - iconW, iconCenterY + iconH / 4);
+
+    // End caps to suggest thickness
+    canvas.fillCircle(iconCenterX - iconW, iconCenterY - iconH / 4, lineWidth/3, BLACK);
+    canvas.fillCircle(iconCenterX - iconW, iconCenterY + iconH / 4, lineWidth/3, BLACK);
+    canvas.fillCircle(iconCenterX, iconCenterY + iconH / 4, lineWidth/3, BLACK);
+    canvas.fillCircle(iconCenterX, iconCenterY - iconH / 4, lineWidth/3, BLACK);
+
+    // Concentric arcs around center (Bruce style: 210-330 degrees)
+    drawArcBasic(canvas, iconCenterX, iconCenterY, (int)(2.5 * radius), (int)(2 * radius), 210, 330, BLACK);
+    drawArcBasic(canvas, iconCenterX, iconCenterY, (int)(2.5 * radius + deltaRadius), (int)(2 * radius + deltaRadius), 210, 330, BLACK);
+    drawArcBasic(canvas, iconCenterX, iconCenterY, (int)(2.5 * radius + 2 * deltaRadius), (int)(2 * radius + 2 * deltaRadius), 210, 330, BLACK);
+  }
+  else if (selectedIndex == 5) { // Settings - gear (from Bruce ConfigMenu, simplified)
+    int radius = scale * 9;
+    // Gear teeth (radial lines)
+    for (int i = 0; i < 6; i++) {
+      float angle = i * 60 * PI / 180.0;
+      int x1 = iconCenterX + cos(angle) * 2 * radius;
+      int y1 = iconCenterY + sin(angle) * 2 * radius;
+      int x2 = iconCenterX + cos(angle) * 3.5 * radius;
+      int y2 = iconCenterY + sin(angle) * 3.5 * radius;
+      canvas.drawLine(x1, y1, x2, y2, BLACK);
+    }
+    // Inner and outer circles
+    canvas.drawCircle(iconCenterX, iconCenterY, 2.5 * radius, BLACK);
+    canvas.drawCircle(iconCenterX, iconCenterY, radius, BLACK);
+  }
+  
+  canvas.setTextColor(BLACK); canvas.setTextSize(TEXT_SIZE);
+  canvas.drawCentreString(mainMenuItems[selectedIndex], 120, cardY + 60, 1);
+  // focus ring around main card for clarity
+  drawFocusRing(centerX, cardY, cardW, cardH, currentText, WHITE, 8);
+  canvas.pushSprite(0,0);
 }
 
 void renderBleMenu(String title, const char* items[], int itemCount) {
   canvas.fillSprite(currentBg);
   drawStatusBar(title);
 
-  // Left: menu list (reserve right column for pairing area)
-  int itemH = 27; int listTop = 26; int listW = 150;
+  // Full-width menu list
+  int itemH = ITEM_HEIGHT; int listTop = LIST_TOP;
   for(int i=0; i<itemCount; i++) {
       if(i == selectedIndex) {
-        canvas.fillRect(0, listTop + (i*itemH), listW - 5, itemH, currentTheme);
+        canvas.fillRect(0, listTop + (i*itemH), 235, itemH, currentTheme);
         canvas.setTextColor(BLACK, currentTheme);
+        drawFocusRing(0, listTop + (i*itemH), 235, itemH, currentText, WHITE);
       } else {
         canvas.setTextColor(currentTheme, BLACK);
       }
-     canvas.drawString(items[i], 10, listTop + (i*itemH) + 5);
+     // item text with padding
+    canvas.setTextSize(TEXT_SIZE);
+     canvas.drawString(items[i], PADDING + 2, listTop + (i*itemH) + 5);
+     // row separator for non-selected
+     if (i != selectedIndex) {
+       canvas.drawFastHLine(PADDING, listTop + (i*itemH) + itemH - 1, 220, currentDark);
+     }
   }
 
-  // Right: Pairing area
-  int panelX = listW + 5; int panelY = 26; int panelW = 240 - panelX - 5; int panelH = 110;
-  canvas.fillRoundRect(panelX, panelY, panelW, panelH, 6, currentDark);
-  canvas.drawRoundRect(panelX, panelY, panelW, panelH, 6, currentTheme);
-  canvas.setTextSize(1);
-  canvas.setTextColor(currentTheme);
-  canvas.drawCentreString("PAIRING", panelX + panelW/2, panelY + 6, 1);
-
-  // Keyboard status
-  bool kb = bleKeyboard.isConnected();
-  bool md = bleMedia.isConnected();
-  int textX = panelX + 8; int lineY = panelY + 28;
-
-  if (kb) {
-    canvas.fillRect(textX - 2, lineY - 2, panelW - 16, 18, currentTheme);
-    canvas.setTextColor(BLACK, currentTheme);
-    canvas.drawString("Keyboard: PAIRED", textX, lineY);
-  } else {
-    canvas.setTextColor(WHITE, currentDark);
-    canvas.drawString("Keyboard: Not paired", textX, lineY);
-  }
-
-  // Media status
-  lineY += 22;
-  if (md) {
-    canvas.fillRect(textX - 2, lineY - 2, panelW - 16, 18, currentTheme);
-    canvas.setTextColor(BLACK, currentTheme);
-    canvas.drawString("Media: PAIRED", textX, lineY);
-  } else {
-    canvas.setTextColor(WHITE, currentDark);
-    canvas.drawString("Media: Not paired", textX, lineY);
-  }
-
-  // Hint / actions (long-press hints for pairing)
-  canvas.setTextColor(currentTheme);
-  canvas.setTextSize(1);
-  canvas.setTextColor(currentTheme);
-  canvas.drawString("Long A: Toggle Keyboard", textX, panelY + panelH - 30);
-  canvas.drawString("Long B: Toggle Media", textX, panelY + panelH - 16);
-
-  // restore sprite
-  canvas.setTextSize(2);
+  drawToast();
+  
   canvas.pushSprite(0,0);
 }
 
 void renderBleAttackScreen() {
   canvas.fillSprite(currentBg);
   
-  bool keyboardAttack = (currentState == BLE_ATTACK_ACTIVE && (currentAttackType < 3));
+  bool keyboardAttack = (currentState == BLE_ATTACK_ACTIVE && (currentAttackType < 3 && currentAttackType >= 0));
   bool spamAttack = (currentState == BLE_ATTACK_ACTIVE && (currentAttackType >= 0));
 
   if (keyboardAttack) {
     if (bleKeyboard.isConnected()) {
       drawStatusBar("ATTACK ACTIVE");
       canvas.setTextColor(currentTheme);
-      if (statusMsg == "ATTACK SENT") {
-          canvas.drawCentreString("ATTACK SENT!", 120, 60, 1);
-      } else {
-          executeKeyboardAttack(); // Execute as soon as connected
-          canvas.drawCentreString(statusMsg, 120, 60, 1);
+      canvas.setTextSize(TEXT_SIZE);
+      
+      // Hold A or B to rapid-fire the attack
+      static unsigned long lastAttackTime = 0;
+      bool btnAHeld = M5.BtnA.isPressed();
+      bool btnBHeld = M5.BtnB.isPressed();
+      
+      if ((btnAHeld || btnBHeld) && (millis() - lastAttackTime > settings.rapidFireDelay)) {
+        executeKeyboardAttack();
+        lastAttackTime = millis();
+        statusMsg = "Sending...";
       }
+      
+      canvas.drawCentreString(statusMsg, 120, 50, 1);
+      canvas.setTextSize(1);
+      canvas.drawCentreString("Hold A or B to rapid-fire", 120, 70, 1);
+      drawFocusRing(40, 42, 160, 40, currentText, WHITE);
     } else {
       drawStatusBar("WAITING");
       canvas.setTextColor(WHITE);
-      canvas.drawCentreString("Pair 'connect for fun'", 120, 60, 1);
+      canvas.setTextSize(TEXT_SIZE);
+      canvas.drawCentreString("Pair:", 120, 50, 1);
+      canvas.drawCentreString("connect for fun", 120, 65, 1);
+      drawFocusRing(30, 42, 180, 40, currentText, WHITE);
     }
   } else if (spamAttack) {
       drawStatusBar("SPAM ACTIVE");
       canvas.setTextColor(RED);
-      canvas.drawCentreString(statusMsg, 120, 60, 1);
+      canvas.setTextSize(TEXT_SIZE);
+      canvas.drawCentreString(String("Broadcasting: ") + statusMsg, 120, 60, 1);
+      drawFocusRing(30, 48, 180, 24, currentText, WHITE);
+  }
+  
+  canvas.pushSprite(0,0);
+}
+
+void renderBlePairing() {
+  canvas.fillSprite(currentBg);
+  drawStatusBar("BLE PAIRING");
+  
+  if (bleKeyboard.isConnected()) {
+    canvas.setTextColor(0x07E0); // Green
+    canvas.setTextSize(TEXT_SIZE);
+    canvas.drawCentreString("Keyboard Paired!", 120, 50, 1);
+    canvas.setTextSize(1);
+    canvas.drawCentreString("Ready for attacks", 120, 70, 1);
+    canvas.drawCentreString("Press Back to continue", 120, 90, 1);
+    drawFocusRing(30, 42, 180, 56, currentText, WHITE);
+  } else {
+    canvas.setTextColor(WHITE);
+    canvas.setTextSize(TEXT_SIZE);
+    canvas.drawCentreString("Pair:", 120, 50, 1);
+    canvas.drawCentreString("connect for fun", 120, 65, 1);
+    canvas.setTextSize(1);
+    canvas.drawCentreString("Waiting for connection...", 120, 85, 1);
+    drawFocusRing(30, 42, 180, 50, currentText, WHITE);
   }
   
   canvas.pushSprite(0,0);
@@ -751,13 +1022,69 @@ void renderMediaRemote() {
   drawStatusBar("MEDIA REMOTE");
   if (bleMedia.isConnected()) {
     canvas.setTextColor(currentTheme);
-    canvas.drawCentreString("A: Play/Pause | B: Next", 120, 60, 1);
+    canvas.setTextSize(TEXT_SIZE);
+    canvas.drawCentreString("A: Play/Pause", 120, 55, 1);
+    canvas.drawCentreString("B: Next Track", 120, 70, 1);
+    drawFocusRing(20, 48, 200, 40, currentText, WHITE);
     if(M5.BtnA.wasPressed()) bleMedia.write(KEY_MEDIA_PLAY_PAUSE);
     if(M5.BtnB.wasPressed()) bleMedia.write(KEY_MEDIA_NEXT_TRACK);
   } else {
     canvas.setTextColor(WHITE);
-    canvas.drawCentreString("Pair 'connect for fun'", 120, 60, 1);
+    canvas.setTextSize(TEXT_SIZE);
+    canvas.drawCentreString("Pair:", 120, 50, 1);
+    canvas.drawCentreString("connect for fun", 120, 65, 1);
+    drawFocusRing(30, 42, 180, 40, currentText, WHITE);
   }
+  canvas.pushSprite(0,0);
+}
+
+void renderSettingsMenu() {
+  canvas.fillSprite(currentBg);
+  drawStatusBar("SETTINGS");
+  
+  // Auto-scroll when selection goes off screen
+  int maxVisible = 4;
+  if (selectedIndex >= scrollOffset + maxVisible) scrollOffset = selectedIndex - maxVisible + 1;
+  if (selectedIndex < scrollOffset) scrollOffset = selectedIndex;
+  
+  int itemH = 27; int listTop = 26;
+  for(int i=0; i<settingsMenuCount; i++) {
+    int displayIndex = i - scrollOffset;
+    if (displayIndex < 0 || displayIndex >= maxVisible) continue;
+    
+    if(i == selectedIndex) {
+      canvas.fillRect(0, listTop + (displayIndex*itemH), 235, itemH, currentTheme);
+      canvas.setTextColor(BLACK, currentTheme);
+      drawFocusRing(0, listTop + (displayIndex*itemH), 235, itemH, currentText, WHITE);
+    } else {
+      canvas.setTextColor(currentTheme, BLACK);
+    }
+    
+    String label = String(settingsMenuItems[i]);
+    canvas.setTextSize(TEXT_SIZE);
+    canvas.drawString(label, 10, listTop + (displayIndex*itemH) + 3);
+    
+    // Show current value on right
+    String value = "";
+    if (i == 0) value = String(settings.brightness) + "/10";
+    else if (i == 1) value = settings.autoDim ? "ON" : "OFF";
+    else if (i == 2) value = String(settings.dimTimeout / 1000) + "s";
+    else if (i == 3) value = settings.autoReconnectBLE ? "ON" : "OFF";
+    else if (i == 4) value = String(settings.rapidFireDelay) + "ms";
+    else if (i == 5) value = ">";
+    
+    if (i == selectedIndex) canvas.setTextColor(BLACK, currentTheme);
+    else canvas.setTextColor(currentTheme, BLACK);
+    canvas.setTextSize(TEXT_SIZE);
+    canvas.drawRightString(value, 225, listTop + (displayIndex*itemH) + 3, 1);
+  }
+  
+  canvas.setTextSize(TEXT_SIZE);
+  canvas.setTextColor(currentTheme);
+  canvas.drawCentreString("A: Toggle/Adjust | B: Next", 120, 125, 1);
+  
+  drawToast();
+  canvas.setTextSize(TEXT_SIZE);
   canvas.pushSprite(0,0);
 }
 
@@ -766,19 +1093,22 @@ void renderThemeMenu() {
   canvas.fillSprite(currentBg);
   drawStatusBar("THEME");
   const char* names[] = { "Matrix Green", "Blue", "Red", "Amber", "Purple", "Cyan", "Orange", "Pink" };
-  uint16_t colors[] = { 0x07E0, 0x001F, 0xF800, 0xFD20, 0x780F, 0x07FF, 0xFC00, 0xF81F };
+  uint16_t colors[] = { 0x0400, 0x0010, 0x8000, 0x8280, 0x4007, 0x0410, 0x8200, 0x8010 };
   int itemH = 13; int top = 28;
   for (int i = 0; i < 8; ++i) {
     int y = top + i * (itemH + 1);
-    if (i == selectedIndex) canvas.fillRect(8, y - 1, 224, itemH + 2, currentTheme);
+    if (i == selectedIndex) {
+      canvas.fillRect(8, y - 1, 224, itemH + 2, currentTheme);
+      drawFocusRing(8, y - 1, 224, itemH + 2, currentText, WHITE);
+    }
     // swatch
     canvas.fillRoundRect(14, y, 20, itemH, 4, colors[i]);
-    canvas.setTextSize(1);
+    canvas.setTextSize(TEXT_SIZE);
     if (i == selectedIndex) canvas.setTextColor(BLACK, currentTheme);
     else canvas.setTextColor(currentTheme, BLACK);
     canvas.drawString(names[i], 42, y + 2);
   }
-  canvas.setTextSize(1);
+  canvas.setTextSize(TEXT_SIZE);
   canvas.setTextColor(currentTheme);
   canvas.drawCentreString("A: Select | B: Next", 120, 130, 1);
   drawToast();
@@ -789,6 +1119,7 @@ void renderThemeMenu() {
 // --- FILE & IR & OTHER FUNCTIONS (UNCHANGED) ---
 
 void loadFileList() {
+  previousState = currentState; // Remember we came from IR_MENU
   currentState = FILE_BROWSER; selectedIndex = 0; scrollOffset = 0; totalFiles = 0;
   File root = LittleFS.open("/");
   File file = root.openNextFile();
@@ -796,14 +1127,18 @@ void loadFileList() {
     if(!file.isDirectory()) {
       String fname = String(file.name());
       if(fname.startsWith("/")) fname = fname.substring(1);
-      fileList[totalFiles] = fname;
-      totalFiles++;
+      // Only show .txt files (IR files)
+      if(fname.endsWith(".txt")) {
+        fileList[totalFiles] = fname;
+        totalFiles++;
+      }
     }
     file = root.openNextFile();
   }
 }
 
 void loadFileCommands(String filename) {
+  savedFileIndex = selectedIndex; // Save current file browser position
   currentFileName = filename; currentState = REMOTE_CONTROL; selectedIndex = 0; scrollOffset = 0; totalCmds = 0;
   File f = LittleFS.open("/" + filename, "r");
   if (!f) return;
@@ -860,17 +1195,15 @@ void fireIR(int index) {
 // module (`tvbgone.cpp`). Use that implementation instead of duplicating it.
 
 void fireAll() {
+  showProgress("Sending IR Codes", 0, totalCmds);
   for(int i=0; i<totalCmds; i++) {
     M5.update();
-    if(M5.Axp.GetBtnPress() == 2) return; 
+    if(M5.Axp.GetBtnPress() == 2) { hideProgress(); return; }
 
+    showProgress(irCommands[i].name, i + 1, totalCmds);
     canvas.fillSprite(currentBg);
-    canvas.fillRect(0, 0, 240, 26, currentTheme);
-    canvas.setTextColor(BLACK); canvas.setTextSize(2);
-    canvas.drawString("TV-B-GONE", 5, 5);
-    canvas.drawRect(20, 60, 200, 20, currentTheme);
-    int width = map(i, 0, totalCmds, 0, 196);
-    canvas.fillRect(22, 62, width, 16, currentTheme);
+    drawStatusBar("TV-B-GONE");
+    drawProgress();
     canvas.setTextColor(currentTheme); canvas.setTextSize(2);
     canvas.drawCentreString(irCommands[i].name, 120, 90, 1);
     canvas.pushSprite(0,0); 
@@ -892,6 +1225,7 @@ void fireAll() {
       }
     delay(150); 
   }
+  hideProgress();
 }
 
 void renderListMenu() {
@@ -906,7 +1240,7 @@ void renderListMenu() {
   if (currentState == FILE_BROWSER) count = totalFiles;
   else if (currentState == REMOTE_CONTROL) count = totalCmds;
     if (currentState == PLACEHOLDER) {
-      canvas.setTextColor(currentTheme); canvas.setTextSize(2);
+      canvas.setTextColor(currentTheme); canvas.setTextSize(1);
       canvas.drawCentreString("Coming Soon", 120, 60, 1);
   } else {
       for(int i=0; i<4; i++) {
@@ -914,6 +1248,7 @@ void renderListMenu() {
         if(idx == selectedIndex) {
           canvas.fillRect(0, listTop + (i*itemH), 235, itemH, currentTheme); 
           canvas.setTextColor(BLACK, currentTheme); 
+          drawFocusRing(0, listTop + (i*itemH), 235, itemH, currentText, WHITE);
         } else { canvas.setTextColor(currentTheme, BLACK); }
          String txt = "";
          if(currentState == FILE_BROWSER) txt = fileList[idx];
@@ -943,11 +1278,50 @@ void drawStatusBar(String title) {
   drawBattery(190, 5);
 }
 
-void drawBattery(int x, int y) {
+void drawBatteryIcon(int x, int y, int width, int height) {
   float v = M5.Axp.GetBatVoltage();
   int pct = (int)((v - 3.2) / (4.1 - 3.2) * 100.0);
   if(pct>100) pct=100; if(pct<0) pct=0;
-  canvas.setTextSize(2); canvas.setTextColor(BLACK, currentTheme);
+  
+  // Battery color based on charge level
+  uint16_t fillColor = currentText;
+  if (pct <= LOW_BATTERY_THRESHOLD) fillColor = 0xF800; // Red
+  else if (pct <= 30) fillColor = 0xFD20; // Orange
+  else fillColor = 0x07E0; // Green
+  
+  // Battery outline
+  canvas.drawRect(x, y, width, height, WHITE);
+  
+  // Battery terminal (small nub on right)
+  int termW = 2;
+  int termH = height / 2;
+  canvas.fillRect(x + width, y + (height - termH) / 2, termW, termH, WHITE);
+  
+  // Fill level
+  int fillW = ((width - 4) * pct) / 100;
+  if (fillW > 0) {
+    canvas.fillRect(x + 2, y + 2, fillW, height - 4, fillColor);
+  }
+  
+  // Show percentage text if space allows
+  if (width >= 30) {
+    canvas.setTextSize(1);
+    canvas.setTextColor(BLACK, currentTheme);
+    canvas.drawRightString(String(pct) + "%", x - 4, y + (height / 2) - 4, 1);
+  }
+}
+
+void drawFocusRing(int x, int y, int w, int h, uint16_t colorOuter, uint16_t colorInner, int radius) {
+  // Outer rounded ring
+  canvas.drawRoundRect(x - FOCUS_RING_INNER_GAP, y - FOCUS_RING_INNER_GAP, w + 2 * FOCUS_RING_INNER_GAP, h + 2 * FOCUS_RING_INNER_GAP, radius, colorOuter);
+  for (int i = 1; i < FOCUS_RING_THICKNESS; ++i) {
+    canvas.drawRoundRect(x - FOCUS_RING_INNER_GAP - i, y - FOCUS_RING_INNER_GAP - i, w + 2 * (FOCUS_RING_INNER_GAP + i), h + 2 * (FOCUS_RING_INNER_GAP + i), max(0, radius - i), colorOuter);
+  }
+  // Inner subtle rounded ring
+  canvas.drawRoundRect(x - 1, y - 1, w + 2, h + 2, max(0, radius - 1), colorInner);
+}
+
+void drawBattery(int x, int y) {
   // Draw bluetooth icon if any BLE connection exists
   bool bt = (bleKeyboard.isConnected() || bleMedia.isConnected());
   if (bt) {
@@ -961,20 +1335,23 @@ void drawBattery(int x, int y) {
       }
     }
   }
-  canvas.drawRightString(String(pct)+"%", 235, y, 1);
+  
+  // Draw battery icon
+  drawBatteryIcon(x + 10, y, 24, 12);
 }
 
 void renderClock() {
   canvas.fillSprite(BLACK);
   M5.Rtc.GetTime(&RTC_TimeStruct);
-  canvas.setTextColor(currentTheme, BLACK); canvas.setTextSize(6);
+  canvas.setTextColor(currentTheme, BLACK); canvas.setTextSize(5);
   String h = (RTC_TimeStruct.Hours < 10 ? "0" : "") + String(RTC_TimeStruct.Hours);
   String m = (RTC_TimeStruct.Minutes < 10 ? "0" : "") + String(RTC_TimeStruct.Minutes);
-  canvas.drawCentreString(h + ":" + m, 120, 30, 1);
+  canvas.drawCentreString(h + ":" + m, 120, 35, 1);
   float v = M5.Axp.GetBatVoltage();
   int pct = (int)((v - 3.2) / (4.1 - 3.2) * 100.0);
-  canvas.setTextSize(2);
-  canvas.drawCentreString("BAT: " + String(pct) + "%", 120, 95, 1);
+  canvas.setTextSize(1);
+  canvas.drawCentreString("Battery: " + String(pct) + "%", 120, 100, 1);
+  drawFocusRing(40, 28, 160, 50, currentText, WHITE);
   canvas.pushSprite(0,0);
 }
 
@@ -1115,15 +1492,16 @@ void renderWiFi() {
   drawStatusBar("WIFI SERVER");
 
   canvas.setTextColor(WHITE);
-  canvas.setTextSize(2);
-  canvas.drawCentreString("SSID: BruceLite", 120, 40, 1);
+  canvas.setTextSize(TEXT_SIZE);
+  canvas.drawCentreString("SSID: BruceLite", 120, 45, 1);
+  canvas.drawCentreString("Pass: 12345678", 120, 60, 1);
   
   canvas.setTextColor(currentTheme);
-  canvas.drawCentreString("URL: cool.shit", 120, 80, 1);
+  canvas.drawCentreString("URL: cool.shit", 120, 85, 1);
   
-  canvas.setTextSize(1);
+  canvas.setTextSize(TEXT_SIZE);
   canvas.setTextColor(LIGHTGREY);
-  canvas.drawCentreString("Press Power to Stop", 120, 115, 1);
+  canvas.drawCentreString("Power: Stop", 120, 115, 1);
   
   canvas.pushSprite(0,0);
 }
@@ -1185,20 +1563,175 @@ void openUrlForOs(const String &os, const String &url) {
 }
 
 // --- TOAST NOTIFICATION SYSTEM ---
-void showToast(String msg) {
+void showToast(String msg, ToastType type) {
   toastMessage = msg;
-  toastEndTime = millis() + 2000; // 2 seconds
+  toastType = type;
+  toastEndTime = millis() + TOAST_DURATION_MS;
+  updateActivity();
 }
 
 void drawToast() {
   if (millis() < toastEndTime && toastMessage.length() > 0) {
-    int w = 160; int h = 24;
-    int x = (240 - w) / 2; int y = 105;
-    canvas.fillRoundRect(x, y, w, h, 6, currentTheme);
-    canvas.drawRoundRect(x, y, w, h, 6, WHITE);
-    canvas.setTextSize(1); canvas.setTextColor(BLACK, currentTheme);
-    canvas.drawCentreString(toastMessage, 120, y + 8, 1);
+    int w = 180; int h = 26;
+    int x = (240 - w) / 2; int y = 100;
+    
+    // Color-coded toast backgrounds
+    uint16_t bgColor = currentTheme;
+    uint16_t borderColor = WHITE;
+    if (toastType == TOAST_SUCCESS) {
+      bgColor = 0x0400; // Dark green
+      borderColor = 0x07E0; // Bright green
+    } else if (toastType == TOAST_ERROR) {
+      bgColor = 0x8000; // Dark red
+      borderColor = 0xF800; // Bright red
+    } else if (toastType == TOAST_WARNING) {
+      bgColor = 0x8280; // Dark orange
+      borderColor = 0xFD20; // Bright orange
+    } else {
+      bgColor = 0x0010; // Dark blue
+      borderColor = 0x001F; // Bright blue
+    }
+    
+    canvas.fillRoundRect(x, y, w, h, 6, bgColor);
+    canvas.drawRoundRect(x, y, w, h, 6, borderColor);
+    canvas.setTextSize(TEXT_SIZE); canvas.setTextColor(WHITE, bgColor);
+    canvas.drawCentreString(toastMessage, 120, y + 9, 1);
   }
+}
+
+// --- PROGRESS TRACKING ---
+void showProgress(String label, int current, int total) {
+  progressLabel = label;
+  progressCurrent = current;
+  progressTotal = total;
+  progressVisible = true;
+  updateActivity();
+}
+
+void hideProgress() {
+  progressVisible = false;
+}
+
+void drawProgress() {
+  if (!progressVisible) return;
+  
+  int barW = 200;
+  int barH = 16;
+  int x = (240 - barW) / 2;
+  int y = 55;
+  
+  // Background bar
+  canvas.fillRoundRect(x, y, barW, barH, 4, currentDark);
+  // subtle inner background for depth
+  canvas.fillRoundRect(x+1, y+1, barW-2, barH-2, 3, BLACK);
+  
+  // Progress fill
+  int fillW = (progressCurrent * (barW - 4)) / max(1, progressTotal);
+  if (fillW > 0) {
+    canvas.fillRoundRect(x + 2, y + 2, fillW, barH - 4, 3, currentTheme);
+    // glossy highlight
+    canvas.fillRect(x + 2, y + 2, fillW, (barH - 4)/3, currentText);
+  }
+  
+  // Border
+  canvas.drawRoundRect(x, y, barW, barH, 4, currentTheme);
+  
+  // Label
+  canvas.setTextSize(TEXT_SIZE);
+  canvas.setTextColor(currentTheme);
+  canvas.drawCentreString(progressLabel, 120, y - 12, 1);
+  
+  // Percentage
+  int pct = (progressCurrent * 100) / max(1, progressTotal);
+  // Render percentage inside bar if space permits
+  canvas.setTextColor(WHITE);
+  canvas.drawCentreString(String(pct) + "%", 120, y + 3, 1);
+}
+
+// --- ACTIVITY & POWER MANAGEMENT ---
+void updateActivity() {
+  lastActivityTime = millis();
+  if (screenDimmed) {
+    int u = settings.brightness; if (u < 1) u = 1; if (u > 10) u = 10;
+    M5.Axp.ScreenBreath(mapUserBrightness(u));
+    screenDimmed = false;
+  }
+}
+
+void checkPowerManagement() {
+  if (!settings.autoDim) return;
+  
+  unsigned long idle = millis() - lastActivityTime;
+  
+  // Dim screen after timeout
+  if (!screenDimmed && idle > settings.dimTimeout) {
+    // Dim to a low but readable level relative to current brightness
+    int u = settings.brightness; if (u < 1) u = 1; if (u > 10) u = 10;
+    int target = mapUserBrightness(max(1, u - 3));
+    M5.Axp.ScreenBreath(target);
+    screenDimmed = true;
+  }
+}
+
+// --- SETTINGS MANAGEMENT ---
+void loadSettings() {
+  if (!LittleFS.exists(SETTINGS_FILE)) return;
+  
+  File f = LittleFS.open(SETTINGS_FILE, "r");
+  if (!f) return;
+  
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0 || line.startsWith("#")) continue;
+    
+    int p = line.indexOf('=');
+    if (p <= 0) continue;
+    
+    String key = line.substring(0, p);
+    String val = line.substring(p + 1);
+    key.trim();
+    val.trim();
+    
+    if (key == "BRIGHTNESS") settings.brightness = val.toInt();
+    else if (key == "AUTO_DIM") settings.autoDim = (val == "1" || val == "true");
+    else if (key == "DIM_TIMEOUT") settings.dimTimeout = val.toInt();
+    else if (key == "AUTO_RECONNECT_BLE") settings.autoReconnectBLE = (val == "1" || val == "true");
+    else if (key == "RAPID_FIRE_DELAY") settings.rapidFireDelay = val.toInt();
+    else if (key == "LAST_KEYBOARD_MAC") settings.lastKeyboardMAC = val;
+    else if (key == "LAST_MEDIA_MAC") settings.lastMediaMAC = val;
+  }
+  f.close();
+  
+  // Apply settings
+  int u = settings.brightness; if (u < 1) u = 1; if (u > 10) u = 10; settings.brightness = u;
+  M5.Axp.ScreenBreath(mapUserBrightness(u));
+}
+
+void saveSettings() {
+  File f = LittleFS.open(SETTINGS_FILE, "w");
+  if (!f) return;
+  
+  f.printf("BRIGHTNESS=%d\n", settings.brightness);
+  f.printf("AUTO_DIM=%d\n", settings.autoDim ? 1 : 0);
+  f.printf("DIM_TIMEOUT=%lu\n", settings.dimTimeout);
+  f.printf("AUTO_RECONNECT_BLE=%d\n", settings.autoReconnectBLE ? 1 : 0);
+  f.printf("RAPID_FIRE_DELAY=%d\n", settings.rapidFireDelay);
+  if (settings.lastKeyboardMAC.length() > 0) f.printf("LAST_KEYBOARD_MAC=%s\n", settings.lastKeyboardMAC.c_str());
+  if (settings.lastMediaMAC.length() > 0) f.printf("LAST_MEDIA_MAC=%s\n", settings.lastMediaMAC.c_str());
+  
+  f.close();
+}
+
+void attemptBLEReconnect() {
+  if (!settings.autoReconnectBLE) return;
+  
+  static unsigned long lastReconnectAttempt = 0;
+  if (millis() - lastReconnectAttempt < 5000) return; // Try every 5 seconds
+  lastReconnectAttempt = millis();
+  
+  // Auto-reconnect logic would go here
+  // This is a placeholder - full implementation would require storing paired device info
 }
 
 // --- THEME LOAD/SAVE ---
@@ -1230,6 +1763,8 @@ void saveTheme() {
   File f = LittleFS.open(THEME_FILE, "w");
   if (f) { char buf[8]; sprintf(buf, "%04x", currentTheme); f.print(String(buf)); f.close(); }
 }
+
+// (duplicate removed; see earlier definition of mapUserBrightness)
 
 // Simple web UI authentication helpers
 String readWebPassword() {
